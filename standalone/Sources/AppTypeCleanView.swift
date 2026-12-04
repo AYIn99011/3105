@@ -284,12 +284,34 @@ struct AppTypeCleanView: View {
     /// are the units, never the directories themselves.
     static func scanGroups(containerPath: String) -> [TypeGroup] {
         _ = ContainerStore.retainContainerAccess(containerPath)
+        let started = Date()
+
+        // One single-pass walk gathers the whole tree with aggregated
+        // sizes; the classification walk below then runs on the
+        // in-memory tree. The old version called listLevel per level,
+        // and listLevel re-scans every listed directory's subtree in
+        // full, so deep trees were traversed once per ancestor level
+        // (90 s of CPU in the 2026-12-05 cpu_resource report).
+        let walked = ContainerInventoryService.walkSubtree(containerPath: containerPath)
+        var children: [String: [InventoryEntry]] = [:]
+        for entry in walked {
+            let parent = (entry.relativePath as NSString).deletingLastPathComponent
+            children[parent, default: []].append(entry)
+        }
+        // Same visit order as listLevel (largest first), so the depth
+        // and visited caps below bite on the same entries as before.
+        for parent in Array(children.keys) {
+            children[parent]?.sort {
+                if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+        }
+
         var units: [InventoryEntry] = []
         var visited = 0
 
         func walk(relativePath: String, depth: Int) {
-            for entry in ContainerInventoryService.listLevel(
-                containerPath: containerPath, relativePath: relativePath) {
+            for entry in children[relativePath] ?? [] {
                 if entry.isSymlink { continue }
                 visited += 1
                 if entry.relativePath == "tmp" || entry.relativePath == "Library/Caches" {
@@ -311,6 +333,11 @@ struct AppTypeCleanView: View {
             }
         }
         walk(relativePath: "", depth: 0)
+        log(
+            "type-scan: \((containerPath as NSString).lastPathComponent) " +
+                "entries=\(walked.count) units=\(units.count) " +
+                "elapsed=\(String(format: "%.2f", Date().timeIntervalSince(started)))s"
+        )
 
         var byType: [FolderType: TypeGroup] = [:]
         for unit in units {

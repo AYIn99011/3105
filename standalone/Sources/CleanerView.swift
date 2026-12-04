@@ -730,15 +730,14 @@ struct CleanerView: View {
         progressDone = 0
 
         DispatchQueue.global(qos: .userInitiated).async {
-            var updatedUsage: [String: LimitedCleanerUsage] = [:]
-            var freedByID: [String: Int64] = [:]
-            var freedBytes: Int64 = 0
-            var removedItems = 0
-            var failedItems = 0
-            var unavailableApps = 0
+            let batchStarted = Date()
 
+            // Phase 1 (serial): resolve container paths. Records carry
+            // their granted path; the fallback resolution probes MCM,
+            // which stays serialized.
+            var jobs: [(record: CleanerAppRecord, containerPath: String)] = []
+            var unavailableApps = 0
             for record in selectedRecords {
-                defer { DispatchQueue.main.async { progressDone += 1 } }
                 // Records carry their granted container path (group and
                 // unknown containers have no bundle ID to resolve by).
                 let containerPath = !record.app.containerPath.isEmpty
@@ -749,27 +748,57 @@ struct CleanerView: View {
                     log("cleaner: bundle unavailable \(record.app.bundleID)")
                     continue
                 }
+                jobs.append((record, containerPath))
+            }
+
+            // Phase 2 (parallel): type-clean + cache rescan per app.
+            // Grants for listed apps are already retained and
+            // grantContainerAccess serializes internally, so scans of
+            // different containers can fan out; the old loop ran every
+            // app serially on one thread.
+            let aggregateLock = NSLock()
+            var updatedUsage: [String: LimitedCleanerUsage] = [:]
+            var freedByID: [String: Int64] = [:]
+            var freedBytes: Int64 = 0
+            var removedItems = 0
+            var failedItems = 0
+            var doneCount = unavailableApps
+            if unavailableApps > 0 {
+                DispatchQueue.main.async { progressDone = unavailableApps }
+            }
+            DispatchQueue.concurrentPerform(iterations: jobs.count) { index in
+                let job = jobs[index]
 
                 // Same logic as the long-press type panel: scan inside
                 // the container and delete only the classified,
                 // pre-selected types — never the whole container.
-                let outcome = AppTypeCleanView.cleanDefaultTypes(containerPath: containerPath)
-                if let usage = try? LimitedCleanerService.scan(
-                    containerURL: URL(fileURLWithPath: containerPath, isDirectory: true),
+                let outcome = AppTypeCleanView.cleanDefaultTypes(containerPath: job.containerPath)
+                let usage = try? LimitedCleanerService.scan(
+                    containerURL: URL(fileURLWithPath: job.containerPath, isDirectory: true),
                     rootValidator: { ContainerStore.isCleanableContainerPath($0.path) }
-                ) {
-                    updatedUsage[record.id] = usage
+                )
+                aggregateLock.lock()
+                if let usage {
+                    updatedUsage[job.record.id] = usage
                 }
-                freedByID[record.id] = outcome.freedBytes
+                freedByID[job.record.id] = outcome.freedBytes
                 freedBytes += outcome.freedBytes
                 removedItems += outcome.removedItemCount
                 failedItems += outcome.failedItemCount
+                doneCount += 1
+                let done = doneCount
+                aggregateLock.unlock()
                 log(
-                    "cleaner: type-cleaned \(record.app.bundleID) " +
+                    "cleaner: type-cleaned \(job.record.app.bundleID) " +
                         "freed=\(outcome.freedBytes) removed=\(outcome.removedItemCount) " +
                         "failed=\(outcome.failedItemCount)"
                 )
+                DispatchQueue.main.async { progressDone = done }
             }
+            log(
+                "cleaner: batch type-clean apps=\(jobs.count) unavailable=\(unavailableApps) " +
+                    "elapsed=\(String(format: "%.2f", Date().timeIntervalSince(batchStarted)))s"
+            )
 
             let resultMessage = language.text(
                 "cleaner.result_message",

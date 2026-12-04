@@ -265,6 +265,214 @@ enum ContainerInventoryService {
         return total
     }
 
+    // MARK: - Whole-container walk (single pass)
+
+    /// Entry factory shared by the walk: same shapes listLevel produces
+    /// (regular files carry their size, directories start at 0/0 and are
+    /// filled with aggregated totals, symlinks are protected 0/0 stubs,
+    /// anything else is not an inventory entry at all).
+    private static func makeEntry(
+        relativePath: String, name: String, information: stat
+    ) -> InventoryEntry? {
+        switch information.st_mode & S_IFMT {
+        case S_IFREG:
+            return InventoryEntry(
+                relativePath: relativePath,
+                name: name,
+                isDirectory: false,
+                isSymlink: false,
+                bytes: max(0, Int64(information.st_size)),
+                itemCount: 1,
+                isProtected: isProtected(relativePath: relativePath),
+                modified: modificationDate(information)
+            )
+        case S_IFDIR:
+            return InventoryEntry(
+                relativePath: relativePath,
+                name: name,
+                isDirectory: true,
+                isSymlink: false,
+                bytes: 0,
+                itemCount: 0,
+                isProtected: isProtected(relativePath: relativePath),
+                modified: modificationDate(information)
+            )
+        case S_IFLNK:
+            return InventoryEntry(
+                relativePath: relativePath,
+                name: name,
+                isDirectory: false,
+                isSymlink: true,
+                bytes: 0,
+                itemCount: 0,
+                isProtected: true,
+                modified: modificationDate(information)
+            )
+        default:
+            return nil
+        }
+    }
+
+    /// Every entry in the container, directory sizes aggregated
+    /// bottom-up, gathered in ONE filesystem traversal.
+    ///
+    /// listLevel is the wrong tool for whole-tree callers: it runs a
+    /// full scanDirectory for every directory it lists, so a walk that
+    /// descends level by level re-scans each subtree once per ancestor
+    /// (the 2026-12-05 cpu_resource report: 90 s of CPU in exactly that
+    /// loop). Here each file is stated once. The top two levels are
+    /// listed serially; every depth-2 directory then becomes an
+    /// independent work item scanned in parallel on its own descriptors,
+    /// so a big container uses more than one core.
+    static func walkSubtree(containerPath: String) -> [InventoryEntry] {
+        guard let rootDescriptor = openContainerRoot(containerPath) else { return [] }
+        defer { close(rootDescriptor) }
+
+        // Phase 1 (serial, shallow): the root level, then one level
+        // into each top-level directory.
+        var rootEntries: [InventoryEntry] = []
+        var topDirectories: [(index: Int, descriptor: Int32)] = []
+        forEachEntry(in: rootDescriptor) { name, information in
+            guard let entry = makeEntry(
+                relativePath: name, name: name, information: information
+            ) else { return }
+            if entry.isDirectory {
+                let childDescriptor = name.withCString {
+                    openat(rootDescriptor, $0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                if childDescriptor >= 0 {
+                    topDirectories.append((rootEntries.count, childDescriptor))
+                }
+            }
+            rootEntries.append(entry)
+        }
+
+        struct WorkItem {
+            let entry: InventoryEntry
+            let descriptor: Int32
+            let topIndex: Int
+        }
+        var workItems: [WorkItem] = []
+        var directByTop: [Int: [InventoryEntry]] = [:]
+        var directTotals: [Int: (bytes: Int64, count: Int)] = [:]
+        for (topIndex, topDescriptor) in topDirectories {
+            let topPath = rootEntries[topIndex].relativePath
+            var direct: [InventoryEntry] = []
+            var bytes: Int64 = 0
+            var count = 0
+            forEachEntry(in: topDescriptor) { name, information in
+                let childPath = topPath + "/" + name
+                guard let entry = makeEntry(
+                    relativePath: childPath, name: name, information: information
+                ) else { return }
+                if entry.isDirectory {
+                    let childDescriptor = name.withCString {
+                        openat(topDescriptor, $0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                    }
+                    if childDescriptor >= 0 {
+                        workItems.append(WorkItem(
+                            entry: entry, descriptor: childDescriptor, topIndex: topIndex
+                        ))
+                    } else {
+                        direct.append(entry) // Unopenable: stays 0/0, as in listLevel.
+                    }
+                } else {
+                    direct.append(entry)
+                    bytes += entry.bytes
+                    count += entry.itemCount
+                }
+            }
+            close(topDescriptor)
+            directByTop[topIndex] = direct
+            directTotals[topIndex] = (bytes, count)
+        }
+
+        // Phase 2 (parallel): one serial recursive scan per work item,
+        // each writing only its own result slot.
+        var partials: [[InventoryEntry]] = Array(repeating: [], count: workItems.count)
+        let partialsLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
+            let item = workItems[index]
+            let scanned = collectSubtree(
+                descriptor: item.descriptor, relativePath: item.entry.relativePath
+            )
+            close(item.descriptor)
+            var own = item.entry
+            own.bytes = scanned.bytes
+            own.itemCount = scanned.itemCount
+            var collected = scanned.entries
+            collected.append(own)
+            partialsLock.lock()
+            partials[index] = collected
+            partialsLock.unlock()
+        }
+
+        // Phase 3 (serial): fill each top-level directory's totals from
+        // its direct entries plus its work items, then assemble.
+        for (topIndex, _) in topDirectories {
+            var totals = directTotals[topIndex] ?? (0, 0)
+            for (index, item) in workItems.enumerated() where item.topIndex == topIndex {
+                if let own = partials[index].last {
+                    totals.bytes += own.bytes
+                    totals.count += own.itemCount
+                }
+            }
+            rootEntries[topIndex].bytes = totals.bytes
+            rootEntries[topIndex].itemCount = totals.count
+        }
+        var result = rootEntries
+        for (_, direct) in directByTop {
+            result.append(contentsOf: direct)
+        }
+        for partial in partials {
+            result.append(contentsOf: partial)
+        }
+        return result
+    }
+
+    /// Recursive scan of one subtree on an already-open descriptor:
+    /// every descendant entry (directories with aggregated totals) plus
+    /// the subtree's own totals. Each file is stated exactly once, by
+    /// the forEachEntry that lists its parent.
+    private static func collectSubtree(
+        descriptor: Int32, relativePath: String
+    ) -> (entries: [InventoryEntry], bytes: Int64, itemCount: Int) {
+        var entries: [InventoryEntry] = []
+        var bytes: Int64 = 0
+        var itemCount = 0
+        forEachEntry(in: descriptor) { name, information in
+            let childPath = relativePath + "/" + name
+            guard let entry = makeEntry(
+                relativePath: childPath, name: name, information: information
+            ) else { return }
+            if entry.isDirectory {
+                let childDescriptor = name.withCString {
+                    openat(descriptor, $0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                guard childDescriptor >= 0 else {
+                    entries.append(entry) // Unopenable: stays 0/0, as in listLevel.
+                    return
+                }
+                let nested = collectSubtree(
+                    descriptor: childDescriptor, relativePath: childPath
+                )
+                close(childDescriptor)
+                var directory = entry
+                directory.bytes = nested.bytes
+                directory.itemCount = nested.itemCount
+                entries.append(contentsOf: nested.entries)
+                entries.append(directory)
+                bytes += nested.bytes
+                itemCount += nested.itemCount
+            } else {
+                entries.append(entry)
+                bytes += entry.bytes
+                itemCount += entry.itemCount
+            }
+        }
+        return (entries, bytes, itemCount)
+    }
+
     // MARK: - Deletion
 
     static func delete(
