@@ -487,15 +487,48 @@ enum ContainerStore {
         var bundlePaths: [String: String] = [:]
         var groupPaths: [String] = []
         var loaded = false
+        /// The container map came from a layout worked out from the
+        /// store itself (unknown iOS release), not a known layout.
+        /// It fills unknown containers but never overrides a prefs
+        /// heuristic identity.
+        var autoLayout = false
     }
 
     private static var lsMapsCache: LSStoreMaps?
     private static let lsMapsLock = NSLock()
 
-    /// Locates the newest LaunchServices CSStore2 blob, using the same
-    /// discovery as launchServicesStoreIdentifiers (lsd's container via
-    /// MCM class 10, or the system-root metadata scan).
-    static func launchServicesStoreData() -> Data? {
+    /// Locates every LaunchServices CSStore2 candidate blob: lsd's
+    /// container via MCM class 10 / the system-root metadata scan, the
+    /// InternalDaemon containers (iOS 27 route), and the legacy cache
+    /// paths. An iOS update can leave the old schema's store next to
+    /// the new one, and the newest file is not always the parseable
+    /// one, so callers parse all candidates and keep the map that
+    /// claims the most containers.
+    static func launchServicesStoreCandidates() -> [(name: String, modified: Date, data: Data)] {
+        var candidates: [(name: String, modified: Date, data: Data)] = []
+        var seenPaths = Set<String>()
+        func consider(storePath: String) {
+            let canonical = ContainerDiscoveryMerger.canonicalPath(storePath)
+            guard seenPaths.insert(canonical).inserted,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: storePath),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value,
+                  size > 0, size <= 64 * 1_024 * 1_024,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: storePath)),
+                  data.count >= 4,
+                  data.prefix(4) == Data([0x62, 0x64, 0x73, 0x6c]) else {
+                return
+            }
+            let modified = (attrs[.modificationDate] as? Date) ?? .distantPast
+            candidates.append(((storePath as NSString).lastPathComponent, modified, data))
+        }
+        func considerCaches(_ cachesPath: String) {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: cachesPath)) ?? []
+            for name in names
+            where name.hasPrefix("com.apple.LaunchServices-") && name.hasSuffix(".csstore") {
+                consider(storePath: (cachesPath as NSString).appendingPathComponent(name))
+            }
+        }
+
         var cachePaths: [String] = []
         var seenCachePaths = Set<String>()
         func addCachePath(_ rawPath: String) {
@@ -525,51 +558,8 @@ enum ContainerStore {
             }
             addCachePath((directory as NSString).appendingPathComponent("Library/Caches"))
         }
-        // iOS 27 route: lsd keeps the store in an InternalDaemon
-        // container. MCM class 10 hands out no sandbox token for it and
-        // the System root cannot be enumerated, so walk the daemon root
-        // like the app root and inspect each container's Library/Caches.
-        var daemonBest: (modified: Date, size: Int64, data: Data)?
-        var daemonScanned = 0
-        for dir in enumerateDirectories(path: daemonDataRoot)
-        where UUID(uuidString: (dir as NSString).lastPathComponent) != nil {
-            let canonical = ContainerDiscoveryMerger.canonicalPath(dir)
-            let handle = grantContainerAccess(canonical, logFailure: false)
-            guard handle >= 0 else { continue }
-            daemonScanned += 1
-            let cachesPath = (canonical as NSString).appendingPathComponent("Library/Caches")
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: cachesPath)) ?? []
-            for name in names
-            where name.hasPrefix("com.apple.LaunchServices-") && name.hasSuffix(".csstore") {
-                let storePath = (cachesPath as NSString).appendingPathComponent(name)
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: storePath),
-                      let size = (attrs[.size] as? NSNumber)?.int64Value,
-                      size > 0, size <= 64 * 1_024 * 1_024,
-                      let data = try? Data(contentsOf: URL(fileURLWithPath: storePath)),
-                      data.count >= 4,
-                      data.prefix(4) == Data([0x62, 0x64, 0x73, 0x6c]) else {
-                    continue
-                }
-                let modified = (attrs[.modificationDate] as? Date) ?? .distantPast
-                if let current = daemonBest,
-                   modified < current.modified
-                    || (modified == current.modified && size <= current.size) {
-                    continue
-                }
-                daemonBest = (modified, size, data)
-            }
-            worse_query_release(handle)
-        }
-        if let daemonBest {
-            log("cleaner: LS store via daemon scan (containers=\(daemonScanned)) bytes=\(daemonBest.data.count)")
-            return daemonBest.data
-        }
-        log("cleaner: LS daemon scan found no store (containers=\(daemonScanned))")
-
         addCachePath("/var/db/lsd")
         addCachePath("/var/mobile/Library/Caches")
-
-        var best: (path: String, modified: Date, size: Int64)?
         for cachePath in cachePaths {
             let hasLease = leasedCachePaths.contains(
                 ContainerDiscoveryMerger.canonicalPath(cachePath)
@@ -581,35 +571,27 @@ enum ContainerStore {
                 handle = grantContainerAccess(cachePath, logFailure: false)
                 if handle < 0 { continue }
             }
-            defer {
-                if handle >= 0 { worse_query_release(handle) }
-            }
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: cachePath)) ?? []
-            for name in names
-            where name.hasPrefix("com.apple.LaunchServices-") && name.hasSuffix(".csstore") {
-                let storePath = (cachePath as NSString).appendingPathComponent(name)
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: storePath),
-                      let size = (attrs[.size] as? NSNumber)?.int64Value,
-                      size > 0, size <= 64 * 1_024 * 1_024 else {
-                    continue
-                }
-                let modified = (attrs[.modificationDate] as? Date) ?? .distantPast
-                if let current = best,
-                   modified < current.modified
-                    || (modified == current.modified && size <= current.size) {
-                    continue
-                }
-                best = (storePath, modified, size)
-            }
+            considerCaches(cachePath)
+            if handle >= 0 { worse_query_release(handle) }
         }
-        guard let best,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: best.path), options: .mappedIfSafe),
-              data.count >= 4,
-              data.prefix(4) == Data([0x62, 0x64, 0x73, 0x6c]) else {
-            return nil
+
+        // iOS 27 route: lsd keeps the store in an InternalDaemon
+        // container. MCM class 10 hands out no sandbox token for it and
+        // the System root cannot be enumerated, so walk the daemon root
+        // like the app root and inspect each container's Library/Caches.
+        var daemonScanned = 0
+        for dir in enumerateDirectories(path: daemonDataRoot)
+        where UUID(uuidString: (dir as NSString).lastPathComponent) != nil {
+            let canonical = ContainerDiscoveryMerger.canonicalPath(dir)
+            let handle = grantContainerAccess(canonical, logFailure: false)
+            guard handle >= 0 else { continue }
+            daemonScanned += 1
+            considerCaches((canonical as NSString).appendingPathComponent("Library/Caches"))
+            worse_query_release(handle)
         }
-        log("cleaner: LS store located bytes=\(data.count)")
-        return data
+        candidates.sort { $0.modified > $1.modified }
+        log("cleaner: LS store candidates=\(candidates.count) (daemon containers=\(daemonScanned))")
+        return candidates
     }
 
     /// Parses the store once per process. The maps are the system's own
@@ -620,8 +602,24 @@ enum ContainerStore {
         defer { lsMapsLock.unlock() }
         if let cached = lsMapsCache { return cached }
         var maps = LSStoreMaps()
-        if let data = launchServicesStoreData(),
-           let parsed = LSStoreParse(data) as? [String: Any] {
+        // Parse every candidate store (newest first, capped) and keep
+        // the one claiming the most containers: after an iOS update
+        // the old schema's store can sit next to the new one, and the
+        // newest file is not always the parseable one.
+        var best: (name: String, parsed: [String: Any], mapped: Int)?
+        for candidate in launchServicesStoreCandidates().prefix(6) {
+            guard let parsed = LSStoreParse(candidate.data) as? [String: Any] else {
+                log("cleaner: LS store candidate \(candidate.name) bytes=\(candidate.data.count) unparseable")
+                continue
+            }
+            let mapped = (parsed["containers"] as? [String: String])?.count ?? 0
+            log("cleaner: LS store candidate \(candidate.name) bytes=\(candidate.data.count): \(parsed["summary"] as? String ?? "?")")
+            if best == nil || mapped > best!.mapped {
+                best = (candidate.name, parsed, mapped)
+            }
+        }
+        if let best {
+            let parsed = best.parsed
             maps.displayNames = parsed["display"] as? [String: String] ?? [:]
             maps.bundleNames = parsed["bundleName"] as? [String: String] ?? [:]
             if let containers = parsed["containers"] as? [String: String] {
@@ -633,8 +631,9 @@ enum ContainerStore {
             maps.groupPaths = (parsed["groups"] as? [String] ?? []).map {
                 ContainerDiscoveryMerger.canonicalPath($0)
             }
+            maps.autoLayout = (parsed["autoLayout"] as? NSNumber)?.boolValue ?? false
             maps.loaded = true
-            log("cleaner: LS store parsed: \(parsed["summary"] as? String ?? "?")")
+            log("cleaner: LS store using \(best.name) mapped=\(best.mapped) autoLayout=\(maps.autoLayout)")
         } else {
             log("cleaner: LS store unavailable")
         }
@@ -745,28 +744,75 @@ enum ContainerStore {
         )
     }
 
-    // Adaptation: the bad_query container-query traversal was patched in
-    // iOS 27 beta 5. Grants now come from worse_query (same containermanager
-    // family, driven through an App Group the app owns). alt_flags is tried
-    // in the upstream PoC's order (true, then false).
+    // Dual-engine grants (approved 2026-12-12, landed 2026-12-13):
+    // hotd0g first (whole-root capable, survives iOS 27.3 beta 2+ where
+    // worse_query died; approach follows WQFiles' WQHotdog), worse_query
+    // as fallback on builds where it still works. Both return a consumed
+    // sandbox-extension handle released by worse_query_release.
+    // alt_flags is tried in the upstream PoC's order (true, then false).
     static func grantContainerAccess(_ containerPath: String, logFailure: Bool = true) -> Int64 {
         guard shouldUseBadQuery else { return -1 }
+        let clean = containerPath.hasSuffix("/") ? String(containerPath.dropLast()) : containerPath
+        // Grants must never overlap even when callers fan out in parallel:
+        // every worse_query call rewrites the same symlink inside the group
+        // container, and the hotd0g shim shares one XPC connection.
+        grantLock.lock()
+        // Whole-root grants first (WQFiles' approach): per-container fid
+        // resolves are refused with EPERM on iOS 27.3 RC, but the shim now
+        // tries the PhotosFileProvider traversal first, and a retained
+        // root extension may cover everything under it. Probe with a real
+        // directory listing; the sentinel handle releases as a no-op.
+        ensureRootGrants()
+        if rootGrantHeld {
+            let normalized = clean.hasPrefix("/var/") ? "/private" + clean : clean
+            if (try? FileManager.default.contentsOfDirectory(atPath: normalized)) != nil {
+                grantLock.unlock()
+                return 0
+            }
+        }
+        let hotd0gHandle = hotd0gGrant(clean)
+        if hotd0gHandle >= 0 {
+            grantLock.unlock()
+            return hotd0gHandle
+        }
         guard let group = AppGroupDiscovery.workingGroupIdentifier() else {
-            log("grant: no accessible app group; cannot grant \(containerPath)")
+            grantLock.unlock()
+            if logFailure {
+                log("grant: hotd0g failed and no accessible app group; cannot grant \(clean)")
+            }
             return -2
         }
-        let clean = containerPath.hasSuffix("/") ? String(containerPath.dropLast()) : containerPath
-        // Every worse_query call rewrites the same symlink inside the
-        // group container (its Library/Caches), so grants must never
-        // overlap even when callers fan out in parallel.
-        grantLock.lock()
         var handle = worse_query(clean, group, false, true)
         if handle < 0 {
             handle = worse_query(clean, group, true, true)
         }
         grantLock.unlock()
         if handle < 0 && logFailure {
-            log("grant: worse_query failed for \(clean) -> \(handle)")
+            log("grant: hotd0g+worse_query failed for \(clean) -> \(handle)")
+        }
+        return handle
+    }
+
+    /// hotd0g grant for one path; -1 on failure. The shim's forged routes
+    /// (Photos traversal, then fid) only engage under /private/var/mobile,
+    /// so /var/... is normalized first. Caller must hold grantLock.
+    private static func hotd0gGrant(_ path: String) -> Int64 {
+        let normalized = path.hasPrefix("/var/") ? "/private" + path : path
+        Hotd0gEngine.installLogger()
+        hd_set_quiet(true)
+        let result = hd_grant_path(normalized)
+        hd_set_quiet(false)
+        guard result["ok"] as? Bool == true,
+              let handle = (result["handle"] as? NSNumber)?.int64Value else {
+            // Diagnostics: surface stage/detail for the first few failures
+            // so a broken route is visible in the exported log.
+            hotd0gFailureCount += 1
+            if hotd0gFailureCount <= 8 {
+                let stage = result["stage"] as? String ?? "?"
+                let detail = result["detail"] as? String ?? ""
+                log("hotd0g grant failed \(normalized) stage=\(stage) detail=\(detail)")
+            }
+            return -1
         }
         return handle
     }
@@ -783,6 +829,38 @@ enum ContainerStore {
     private static var retainedGrantHandles: [String: Int64] = [:]
     private static let retainedGrantLock = NSLock()
     private static let grantLock = NSLock()
+    /// Guarded by grantLock; caps hotd0g failure diagnostics in the log.
+    private static var hotd0gFailureCount = 0
+    /// Guarded by grantLock; whole-root hotd0g extensions retained for the
+    /// process lifetime (never released).
+    private static var rootGrantsTried = false
+    private static var rootGrantHeld = false
+    private static var rootGrantHandles: [Int64] = []
+
+    /// Caller must hold grantLock. Tries each root once, logs the outcome.
+    private static func ensureRootGrants() {
+        guard !rootGrantsTried else { return }
+        rootGrantsTried = true
+        for root in ["/private/var/mobile",
+                     "/private/var/mobile/Containers",
+                     "/private/var/mobile/Library"] {
+            Hotd0gEngine.installLogger()
+            hd_set_quiet(true)
+            let result = hd_grant_path(root)
+            hd_set_quiet(false)
+            if result["ok"] as? Bool == true,
+               let handle = (result["handle"] as? NSNumber)?.int64Value {
+                rootGrantHandles.append(handle)
+                rootGrantHeld = true
+                let route = result["route"] as? String ?? "-"
+                log("hotd0g root grant ok \(root) route=\(route) handle=\(handle)")
+            } else {
+                let stage = result["stage"] as? String ?? "?"
+                let detail = result["detail"] as? String ?? ""
+                log("hotd0g root grant failed \(root) stage=\(stage) detail=\(detail)")
+            }
+        }
+    }
 
     /// Grants access to a container and keeps the extension alive for the
     /// rest of the process, mirroring the MCM lease registry. Returns true
@@ -979,10 +1057,24 @@ enum ContainerStore {
             identityLock.unlock()
         }
 
-        // Phase C (serial): claim rules unchanged -- a verified identity
-        // replaces an unverified one, otherwise the first claim wins.
+        // The LaunchServices store is the system's own container ->
+        // bundle ID record, so it outranks every heuristic below. It
+        // used to run only as a rescue pass over containers prefs
+        // failed to name, which meant a wrong prefs guess (unverified
+        // whenever MCM is unavailable, e.g. a bundle ID that is not
+        // com.apple.mobile.MobileHouseArrest) could never be corrected
+        // and also blocked the LS claim for the real owner. Load it
+        // before claiming so LS identities win outright; prefs remain
+        // the fallback for containers the store does not map.
+        let lsMaps = lsStoreMaps()
+
+        // Phase C (serial): LS identity first, then container metadata,
+        // then prefs candidates. A verified identity replaces an
+        // unverified duplicate claim, otherwise the first claim wins.
         var resolved: [InstalledApp] = []
         var identifiedCount = 0
+        var lsIdentifiedCount = 0
+        var identityConflictCount = 0
         var metadataIdentifiedCount = 0
         var prefsIdentifiedCount = 0
         var verifiedIdentifiedCount = 0
@@ -1001,7 +1093,36 @@ enum ContainerStore {
             var bundleID = identity.metadataBundleID
             var displayName = identity.metadataName
             var identityVerified = false
-            if bundleID.isEmpty || bundleID.hasPrefix("systemgroup.") {
+            let lsOwner = lsMaps.loaded ? lsMaps.containerOwners[canonical] : nil
+            // What the heuristics would have claimed, for the conflict
+            // log and the auto-layout safety below.
+            let heuristic = (!bundleID.isEmpty && !bundleID.hasPrefix("systemgroup."))
+                ? bundleID
+                : (identity.verified ?? identity.candidates.first)
+            // A worked-out (auto) layout map is a strong inference, not
+            // the system's own record: it names containers the
+            // heuristics cannot, but never overrides a heuristic
+            // identity it disagrees with.
+            let autoBlocked = lsMaps.autoLayout && heuristic != nil && heuristic != lsOwner
+            if let lsOwner, !lsOwner.isEmpty, !lsOwner.hasPrefix("systemgroup."), !autoBlocked {
+                if let heuristic, heuristic != lsOwner,
+                   !heuristic.hasPrefix("systemgroup.") {
+                    identityConflictCount += 1
+                    if identityConflictCount <= 12 {
+                        log("cleaner: identity conflict container=\(canonical) ls=\(lsOwner) heuristic=\(heuristic) -> ls wins")
+                    }
+                }
+                bundleID = lsOwner
+                displayName = lsMaps.displayNames[lsOwner] ?? ""
+                identityVerified = !lsMaps.autoLayout
+                lsIdentifiedCount += 1
+            } else if bundleID.isEmpty || bundleID.hasPrefix("systemgroup.") {
+                if autoBlocked, let lsOwner {
+                    identityConflictCount += 1
+                    if identityConflictCount <= 12 {
+                        log("cleaner: identity conflict container=\(canonical) ls(auto)=\(lsOwner) heuristic=\(heuristic ?? "-") -> heuristic wins")
+                    }
+                }
                 let pick = identity.verified ?? identity.candidates.first
                 if let pick, !pick.hasPrefix("systemgroup.") {
                     bundleID = pick
@@ -1054,7 +1175,7 @@ enum ContainerStore {
                 resolved.append(app)
             }
         }
-        log("cleaner: filesystem resolve total=\(dirs.count) granted=\(grantedCount) identified=\(identifiedCount) (metadata=\(metadataIdentifiedCount) prefs=\(prefsIdentifiedCount) verified=\(verifiedIdentifiedCount)) failed=\(failedCount)")
+        log("cleaner: filesystem resolve total=\(dirs.count) granted=\(grantedCount) identified=\(identifiedCount) (ls=\(lsIdentifiedCount) metadata=\(metadataIdentifiedCount) prefs=\(prefsIdentifiedCount) verified=\(verifiedIdentifiedCount) conflicts=\(identityConflictCount)) failed=\(failedCount)")
 
         // Dictionary probing: apps whose local Preferences are empty
         // (their defaults live in an App Group suite) never produce
@@ -1110,13 +1231,14 @@ enum ContainerStore {
             log("cleaner: dictionary probe hits=\(probeHits)")
         }
 
-        // LaunchServices store pass: the CSStore2 database lsd maintains
-        // maps container paths to bundle IDs authoritatively, including
-        // apps whose prefs live in an App Group suite. Claims made here
-        // count as verified, so the probe rules above never displace them.
-        let lsMaps = lsStoreMaps()
+        // LaunchServices rescue/sweep pass: Phase C already claimed
+        // every enumerated container the store maps, so what remains
+        // here is (a) unclaimed containers whose LS owner was blocked
+        // by a duplicate bundle-ID claim above and can now be retried,
+        // and (b) containers the inode walk never enumerated.
+        var lsRescueHits = 0
+        var lsSweepHits = 0
         if lsMaps.loaded {
-            var lsHits = 0
             for path in unclaimedPaths where resolvedIndexByPath[path] == nil {
                 guard let bundleID = lsMaps.containerOwners[path],
                       !bundleID.hasPrefix("systemgroup."),
@@ -1135,16 +1257,19 @@ enum ContainerStore {
                 )
                 resolvedIndexByPath[path] = resolved.count
                 resolvedIndexByBundleID[bundleID] = resolved.count
-                resolvedVerified[bundleID] = true
+                resolvedVerified[bundleID] = !lsMaps.autoLayout
                 resolved.append(app)
-                lsHits += 1
+                lsRescueHits += 1
             }
             // Containers the inode walk never enumerated: extensions live
             // under PluginKitPlugin, and a busy volume can hide app
             // containers from the walk as well.
             for (path, bundleID) in lsMaps.containerOwners
             where resolvedIndexByPath[path] == nil && resolvedIndexByBundleID[bundleID] == nil {
-                guard !bundleID.hasPrefix("systemgroup.") else { continue }
+                // Plug-in (extension) containers are not apps: listing
+                // them inflated the scan to 1654 bundles on build 10.
+                guard path.contains("/Data/Application/"),
+                      !bundleID.hasPrefix("systemgroup.") else { continue }
                 let sweepHandle = grantContainerAccess(path, logFailure: false)
                 guard sweepHandle >= 0 else { continue }
                 registerRetainedGrant(handle: sweepHandle, for: path)
@@ -1158,12 +1283,12 @@ enum ContainerStore {
                 )
                 resolvedIndexByPath[path] = resolved.count
                 resolvedIndexByBundleID[bundleID] = resolved.count
-                resolvedVerified[bundleID] = true
+                resolvedVerified[bundleID] = !lsMaps.autoLayout
                 resolved.append(app)
-                lsHits += 1
+                lsSweepHits += 1
             }
-            if lsHits > 0 {
-                log("cleaner: LS store claims=\(lsHits)")
+            if lsRescueHits + lsSweepHits > 0 {
+                log("cleaner: LS store claims=\(lsRescueHits + lsSweepHits) (rescue=\(lsRescueHits) sweep=\(lsSweepHits))")
             }
         }
 
@@ -1178,16 +1303,24 @@ enum ContainerStore {
             resolvedIndexByPath[path] = resolved.count
             resolved.append(InstalledApp(
                 bundleID: "unknown:" + uuid,
-                name: "未知应用",
+                name: "未知应用 · \(uuid.prefix(8))",
                 containerPath: path,
                 version: "",
                 icon: nil
             ))
             unknownCount += 1
+            if unknownCount <= 20 {
+                log("cleaner: unknown container listed uuid=\(uuid)")
+            }
         }
         if unknownCount > 0 {
             log("cleaner: unknown containers listed=\(unknownCount)")
         }
+        // One-line source accounting for the enumerated app containers,
+        // so a pasted log reconciles without cross-referencing the
+        // per-phase lines. Duplicate bundle-ID claims collapse into a
+        // single row, so the sources can sum past `listed`.
+        log("cleaner: identity summary enumerated=\(dirs.count) granted=\(grantedCount) identified ls=\(lsIdentifiedCount + lsRescueHits) metadata=\(metadataIdentifiedCount) prefs=\(prefsIdentifiedCount) unknown=\(unknownCount) conflicts=\(identityConflictCount) sweep=\(lsSweepHits) listed=\(resolved.count)")
 
         // Friendly names: the LaunchServices store first (the system's
         // own current record), then the built-in table, then the store's

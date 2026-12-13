@@ -6,5 +6,7 @@
 	<array>
 		<string>group.com.ayinjun.cleaner</string>
 	</array>
+	<key>com.apple.developer.siri</key>
+	<true/>
 </dict>
 </plist>

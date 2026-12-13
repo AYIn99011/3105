@@ -6,6 +6,10 @@ struct LogView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appLanguage) private var language
     @State private var copied = false
+    @State private var hotd0gBusy = false
+    @State private var hotd0gCandidates: [Hotd0gEngine.CleanCandidate] = []
+    @State private var showHotd0gConfirm = false
+    @State private var hotd0gStatus = ""
 
     private var shareText: String {
         var lines: [String] = []
@@ -19,6 +23,9 @@ struct LogView: View {
 
     var body: some View {
         NavigationStack {
+            VStack(spacing: 0) {
+                hotd0gTestSection
+                Divider()
             Group {
                 if appLog.entries.isEmpty {
                     VStack(spacing: 14) {
@@ -72,6 +79,7 @@ struct LogView: View {
                     }
                 }
             }
+            }
             .background(AppTheme.consoleBackground.ignoresSafeArea())
             .navigationTitle(language.text("logs.title"))
             .navigationBarTitleDisplayMode(.inline)
@@ -100,6 +108,91 @@ struct LogView: View {
                     Button(language.text("common.done")) { dismiss() }
                         .fontWeight(.semibold)
                 }
+            }
+        }
+    }
+
+    // MARK: - hotd0g test (test build only)
+
+    private var hotd0gTestSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("hotd0g 测试（清扫·HD）")
+                .font(.headline)
+            Text("先点连接测试，把日志贴回去确认；清理按钮等确认后再点。清理只删 CrashReporter 里 7 天前的文件，panic/jetsam 保留。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Button("连接测试") { runHotd0gTest() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(hotd0gBusy)
+                Button("清理崩溃日志", role: .destructive) { scanHotd0gCandidates() }
+                    .buttonStyle(.bordered)
+                    .disabled(hotd0gBusy)
+                if hotd0gBusy { ProgressView().controlSize(.small) }
+            }
+            if !hotd0gStatus.isEmpty {
+                Text(hotd0gStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(AppTheme.pageInset)
+        .confirmationDialog(
+            "删除 \(hotd0gCandidates.count) 个 7 天前的崩溃日志？",
+            isPresented: $showHotd0gConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) { deleteHotd0gCandidates() }
+            Button("取消", role: .cancel) { hotd0gCandidates = [] }
+        } message: {
+            Text("只删 Library/Logs/CrashReporter 顶层文件，panic/jetsam 与近 7 天的保留。此操作不可恢复。")
+        }
+    }
+
+    private func runHotd0gTest() {
+        hotd0gBusy = true
+        hotd0gStatus = "连接测试中…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            Hotd0gEngine.runConnectionTest()
+            DispatchQueue.main.async {
+                hotd0gBusy = false
+                hotd0gStatus = "连接测试完成，看下方日志"
+            }
+        }
+    }
+
+    private func scanHotd0gCandidates() {
+        hotd0gBusy = true
+        hotd0gStatus = "扫描崩溃日志中…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let candidates = Hotd0gEngine.crashLogCandidates()
+            DispatchQueue.main.async {
+                hotd0gBusy = false
+                guard let candidates else {
+                    hotd0gStatus = "扫描失败，看下方日志"
+                    return
+                }
+                if candidates.isEmpty {
+                    hotd0gStatus = "没有可删的（7 天前且非 panic/jetsam）"
+                } else {
+                    hotd0gCandidates = candidates
+                    showHotd0gConfirm = true
+                }
+            }
+        }
+    }
+
+    private func deleteHotd0gCandidates() {
+        let candidates = hotd0gCandidates
+        hotd0gCandidates = []
+        hotd0gBusy = true
+        hotd0gStatus = "删除中…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (deleted, skipped, freed) = Hotd0gEngine.deleteCrashLogs(candidates)
+            DispatchQueue.main.async {
+                hotd0gBusy = false
+                hotd0gStatus = "已删 \(deleted) 个，跳过 \(skipped) 个，释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))"
             }
         }
     }

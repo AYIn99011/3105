@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 ///   @"bundlePaths" NSDictionary<NSString *, NSString *> bundle id -> .app path
 ///   @"groups"     NSArray<NSString *> shared AppGroup container paths
 ///   @"summary"    NSString, one-line statistics for the log
+///   @"autoLayout" NSNumber BOOL: the container map came from a layout
+///                 worked out from the store (unknown iOS release), not
+///                 a known layout; rank it below prefs heuristics
 NSDictionary<NSString *, id> *_Nullable LSStoreParse(NSData *data);
 
 NS_ASSUME_NONNULL_END

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - adapt/worse-query
+      - hotd0g-test
     paths:
       - 'standalone/**'
       - '.github/workflows/build-qingsao-ipa.yml'
@@ -49,15 +49,15 @@ jobs:
           APP_PATH=$(find build -name "*.app" -maxdepth 4 | head -1)
           echo "App: $APP_PATH"
           test -n "$APP_PATH"
-          rm -rf Payload Qingsao-unsigned.ipa
+          rm -rf Payload Qingsao-hotd0g-unsigned.ipa
           mkdir Payload
           cp -R "$APP_PATH" Payload/
-          zip -qry Qingsao-unsigned.ipa Payload
-          ls -lh Qingsao-unsigned.ipa
+          zip -qry Qingsao-hotd0g-unsigned.ipa Payload
+          ls -lh Qingsao-hotd0g-unsigned.ipa
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: qingsao-unsigned-ipa
-          path: Qingsao-unsigned.ipa
+          name: qingsao-hotd0g-unsigned-ipa
+          path: Qingsao-hotd0g-unsigned.ipa
           if-no-files-found: error

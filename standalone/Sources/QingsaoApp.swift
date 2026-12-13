@@ -20,6 +20,9 @@ struct QingsaoApp: App {
                 WallpaperView()
                     .tabItem { Label("壁纸", systemImage: "photo.on.rectangle") }
 
+                AnalyticsLogView()
+                    .tabItem { Label("分析日志", systemImage: "list.bullet.rectangle") }
+
                 LogView()
                     .tabItem { Label("日志", systemImage: "doc.text") }
             }

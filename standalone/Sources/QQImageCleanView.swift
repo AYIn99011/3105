@@ -28,6 +28,8 @@ enum QQImageScanner {
         let n = name.lowercased()
         if n.contains("qq_images") || n.contains("image_cache") { return true }
         if n.contains("chat_image") || n.contains("chatimage") { return true }
+        if n.hasPrefix("image_") { return true }
+        if n.contains("emoji") || n.contains("emoticon") || n.contains("sticker") { return true }
         if n == "image" || n == "images" || n == "picture" || n == "pictures" { return true }
         return false
     }
@@ -107,17 +109,23 @@ enum QQImageScanner {
         func excluded(_ dir: String) -> Bool {
             if structural.contains(dir) { return true }
             let lower = dir.lowercased()
-            return lower.contains("emoticon") || lower.contains("sticker")
-                || lower.contains("expression") || lower.contains("emoji")
-                || lower.contains("avatar")
+            // Emoticon stores are the main target (user call), so
+            // emoji/sticker dirs stay in; only avatar/short-video/
+            // built-in face art are excluded.
+            return lower.contains("avatar") || lower.contains("shortvideo")
+                || lower.contains("faceconfig")
         }
 
         var candidates: [(dir: String, count: Int, bytes: Int64)] = []
         for (dir, stat) in rollup where !excluded(dir) {
             guard dir.split(separator: "/").count >= 2 else { continue }
             let avg = stat.bytes / Int64(max(stat.count, 1))
-            guard avg >= 60_000 else { continue }
             let nameHit = isChatImageDirectory((dir as NSString).lastPathComponent)
+            // Named image stores bypass the average-size gate:
+            // thumbnails average ~39KB and originals ~59KB, both
+            // under the old 60KB line, while sticker art was kept
+            // out by the name exclusions above.
+            guard nameHit || avg >= 60_000 else { continue }
             if stat.bytes >= 30_000_000 || (nameHit && stat.bytes >= 5_000_000) {
                 candidates.append((dir, stat.count, stat.bytes))
             }
@@ -187,6 +195,7 @@ enum QQThumbnailLoader {
 @MainActor
 final class QQImageModel: ObservableObject {
     @Published var items: [QQImageItem] = []
+    @Published var rootDirs: [String] = []
     @Published var selected: Set<String> = []
     @Published var isScanning = false
     @Published var isDeleting = false
@@ -253,6 +262,7 @@ final class QQImageModel: ObservableObject {
             QQImageScanner.scan(containerPath: container)
         }.value
         items = scan.items
+        rootDirs = scan.matchedDirs
         selected.removeAll()
         isScanning = false
         for dir in scan.matchedDirs {
@@ -307,11 +317,11 @@ final class QQImageModel: ObservableObject {
 
 // MARK: - Views
 
-private struct QQCellFrameKey: PreferenceKey {
-    static var defaultValue: [Int: CGRect] = [:]
-    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
-        value.merge(nextValue()) { _, new in new }
-    }
+/// Reference box so an async thumbnail completion can tell
+/// whether the cell still represents the file it loaded for.
+/// (A captured struct copy would always compare equal.)
+private final class QQThumbToken {
+    var path = ""
 }
 
 private struct QQThumbCell: View {
@@ -320,19 +330,29 @@ private struct QQThumbCell: View {
     let selected: Bool
 
     @State private var image: UIImage?
+    @State private var token = QQThumbToken()
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            ZStack {
-                Color.secondary.opacity(0.15)
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
+            // The clear square owns the cell size; the image is
+            // framed to exactly that square. An unconstrained
+            // scaledToFill image overflows the cell, and its hit
+            // area spills into neighbouring rows — tapping row 1
+            // selected row 3.
+            Color.secondary.opacity(0.15)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    GeometryReader { geo in
+                        if let image {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        }
+                    }
                 }
-            }
-            .aspectRatio(1, contentMode: .fill)
-            .clipped()
+                .clipped()
 
             Text(sizeText)
                 .font(.system(size: 10, weight: .medium))
@@ -347,10 +367,20 @@ private struct QQThumbCell: View {
             }
         }
         .clipped()
+        .contentShape(Rectangle())
         .task(id: absolutePath) {
             image = nil
-            QQThumbnailLoader.load(path: absolutePath, maxPixel: 320) { loaded in
-                image = loaded
+            // Capture the path this load belongs to: LazyVGrid
+            // recycles cells, and a late completion for the old
+            // item must not paint its thumbnail into a cell that
+            // now represents a different file (tap target and
+            // displayed image diverged: tap image 1, select 2).
+            let requested = absolutePath
+            token.path = requested
+            QQThumbnailLoader.load(path: requested, maxPixel: 320) { loaded in
+                if token.path == requested {
+                    image = loaded
+                }
             }
         }
     }
@@ -403,15 +433,10 @@ private struct QQImagePreviewView: View {
 
 struct QQImageCleanView: View {
     @StateObject private var model = QQImageModel()
-    @State private var cellFrames: [Int: CGRect] = [:]
-    @State private var brushAnchor: Int?
-    @State private var brushCurrent: Int?
-    @State private var brushTarget = true
-    @State private var brushBase: Set<String> = []
-    @State private var brushing = false
-    @State private var previewItem: QQImageItem?
     @State private var confirmDelete = false
-    @State private var viewportHeight: CGFloat = 0
+    @State private var brushMode = false
+    @State private var brushPaint: Bool?   // true=select, false=deselect
+    @State private var gridWidth: CGFloat = 0
 
     private let columns = [GridItem](repeating: GridItem(.flexible(), spacing: 3), count: 4)
 
@@ -450,14 +475,6 @@ struct QQImageCleanView: View {
         } message: {
             Text(model.resultText ?? "")
         }
-        .fullScreenCover(item: $previewItem) { item in
-            QQImagePreviewView(
-                absolutePath: absolutePath(for: item),
-                sizeText: QQImageModel.format(item.size),
-                isSelected: effectiveSelected(item),
-                onToggleSelect: { model.toggle(item) }
-            )
-        }
     }
 
     private var resultPresented: Binding<Bool> {
@@ -487,9 +504,13 @@ struct QQImageCleanView: View {
                 Button("全选") {
                     model.selected = Set(model.items.map(\.relativePath))
                 }
-                .disabled(model.items.isEmpty || brushing)
+                .disabled(model.items.isEmpty)
                 Button("清空选择") { model.selected.removeAll() }
-                    .disabled(model.selected.isEmpty || brushing)
+                    .disabled(model.selected.isEmpty)
+                Button(brushMode ? "滑动选择·开" : "滑动选择") {
+                    brushMode.toggle()
+                }
+                .foregroundStyle(brushMode ? Color.accentColor : Color.primary)
                 Spacer()
                 Button(role: .destructive) {
                     confirmDelete = true
@@ -500,7 +521,7 @@ struct QQImageCleanView: View {
                         Text("删除").bold()
                     }
                 }
-                .disabled(model.selected.isEmpty || model.isDeleting || brushing)
+                .disabled(model.selected.isEmpty || model.isDeleting)
             }
             .font(.subheadline)
             if let status = model.statusText {
@@ -515,155 +536,88 @@ struct QQImageCleanView: View {
     }
 
     private var grid: some View {
-        // Frames and the brush drag share the QQVIEW *viewport*
-        // coordinate space. The v1 build measured both in the scroll
-        // content's space, where a scrolling finger looks stationary —
-        // the long-press fired mid-scroll and scrollDisabled froze the
-        // list for good.
-        ZStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    if model.items.isEmpty && !model.isScanning {
-                        ContentUnavailableView(
-                            "没有图片",
-                            systemImage: "photo.slash",
-                            description: Text(model.statusText ?? "未发现聊天图片。")
-                        )
-                        .padding(.top, 60)
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 3) {
-                            ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
-                                cell(index: index, item: item)
-                            }
-                        }
-                        .padding(3)
-                        .onPreferenceChange(QQCellFrameKey.self) { frames in
-                            cellFrames = frames
-                        }
-                        .gesture(brushGesture(proxy: proxy))
+        // Tap an image to select/deselect. Brush (slide) selection
+        // is an explicit mode: while on, scrolling is locked and
+        // dragging paints selection across cells; the first cell
+        // touched decides select vs deselect for the stroke.
+        ScrollView {
+            if model.items.isEmpty && !model.isScanning {
+                ContentUnavailableView(
+                    "没有图片",
+                    systemImage: "photo.slash",
+                    description: Text(model.statusText ?? "未发现聊天图片。")
+                )
+                .padding(.top, 60)
+            } else {
+                LazyVGrid(columns: columns, spacing: 3) {
+                    ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                        cell(index: index, item: item)
                     }
                 }
-                .scrollDisabled(brushing)
+                .padding(3)
+                .coordinateSpace(name: "qqgrid")
+                .gesture(brushGesture)
             }
         }
-        .background(
+        .scrollDisabled(brushMode)
+        .background {
             GeometryReader { geo in
                 Color.clear
-                    .onAppear { viewportHeight = geo.size.height }
-                    .onChange(of: geo.size.height) { _, newValue in
-                        viewportHeight = newValue
-                    }
+                    .onAppear { gridWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, width in gridWidth = width }
             }
-        )
-        .coordinateSpace(name: "QQVIEW")
+        }
+    }
+
+    private var brushGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("qqgrid"))
+            .onChanged { value in
+                guard brushMode, let index = index(at: value.location) else { return }
+                let item = model.items[index]
+                if brushPaint == nil {
+                    brushPaint = !model.selected.contains(item.relativePath)
+                }
+                if brushPaint == true {
+                    model.selected.insert(item.relativePath)
+                } else {
+                    model.selected.remove(item.relativePath)
+                }
+            }
+            .onEnded { _ in brushPaint = nil }
+    }
+
+    /// Grid geometry: 4 columns, 3pt spacing, 3pt outer padding,
+    /// square cells. Location is in grid content coordinates, so
+    /// scroll offset is already accounted for.
+    private func index(at location: CGPoint) -> Int? {
+        guard gridWidth > 0 else { return nil }
+        let cell = (gridWidth - 6 - 9) / 4
+        guard cell > 0 else { return nil }
+        let col = Int((location.x - 3) / (cell + 3))
+        let row = Int((location.y - 3) / (cell + 3))
+        guard col >= 0, col < 4, row >= 0 else { return nil }
+        let index = row * 4 + col
+        return index < model.items.count ? index : nil
     }
 
     private func cell(index: Int, item: QQImageItem) -> some View {
-        let selected = effectiveSelected(index: index, item: item)
+        let selected = model.selected.contains(item.relativePath)
         return ZStack(alignment: .topTrailing) {
             QQThumbCell(
                 absolutePath: absolutePath(for: item),
                 sizeText: QQImageModel.format(item.size),
                 selected: selected
             )
-            .onTapGesture { previewItem = item }
+            .onTapGesture { if !brushMode { model.toggle(item) } }
 
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 20))
                 .foregroundStyle(selected ? Color.accentColor : .white)
                 .shadow(color: .black.opacity(0.5), radius: 2)
                 .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
-                .onTapGesture { model.toggle(item) }
+                .allowsHitTesting(false)
         }
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(
-                    key: QQCellFrameKey.self,
-                    value: [index: geo.frame(in: .named("QQVIEW"))]
-                )
-            }
-        )
         .id(item.id)
-    }
-
-    // MARK: Brush selection
-
-    private func effectiveSelected(index: Int, item: QQImageItem) -> Bool {
-        if let anchor = brushAnchor, let current = brushCurrent {
-            let range = min(anchor, current)...max(anchor, current)
-            if range.contains(index) { return brushTarget }
-            return brushBase.contains(item.relativePath)
-        }
-        return model.selected.contains(item.relativePath)
-    }
-
-    private func effectiveSelected(_ item: QQImageItem) -> Bool {
-        if let index = model.items.firstIndex(of: item) {
-            return effectiveSelected(index: index, item: item)
-        }
-        return model.selected.contains(item.relativePath)
-    }
-
-    private func indexAt(_ point: CGPoint) -> Int? {
-        if let hit = cellFrames.first(where: { $0.value.contains(point) })?.key {
-            return hit
-        }
-        return cellFrames.min { a, b in
-            let da = hypot(a.value.midX - point.x, a.value.midY - point.y)
-            let db = hypot(b.value.midX - point.x, b.value.midY - point.y)
-            return da < db
-        }?.key
-    }
-
-    private func brushGesture(proxy: ScrollViewProxy) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.2)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("QQVIEW")))
-            .onChanged { value in
-                guard case .second(true, let dragValue) = value, let drag = dragValue else { return }
-                guard let index = indexAt(drag.location) else { return }
-                if brushAnchor == nil {
-                    brushAnchor = index
-                    brushBase = model.selected
-                    brushTarget = !brushBase.contains(model.items[index].relativePath)
-                    brushing = true
-                }
-                brushCurrent = index
-                // Edge auto-scroll while brushing: finger near the
-                // viewport edge, or sitting on the last rendered row.
-                let nearBottom = drag.location.y > viewportHeight - 70
-                let nearTop = drag.location.y < 70
-                if let maxRendered = cellFrames.keys.max(),
-                   (nearBottom || index >= maxRendered),
-                   maxRendered < model.items.count - 1 {
-                    withAnimation(.linear(duration: 0.12)) {
-                        proxy.scrollTo(model.items[maxRendered].id, anchor: .bottom)
-                    }
-                } else if let minRendered = cellFrames.keys.min(),
-                          (nearTop || index <= minRendered),
-                          minRendered > 0 {
-                    withAnimation(.linear(duration: 0.12)) {
-                        proxy.scrollTo(model.items[minRendered].id, anchor: .top)
-                    }
-                }
-            }
-            .onEnded { _ in
-                if let anchor = brushAnchor, let current = brushCurrent {
-                    var next = brushBase
-                    let range = min(anchor, current)...max(anchor, current)
-                    for i in range where model.items.indices.contains(i) {
-                        if brushTarget {
-                            next.insert(model.items[i].relativePath)
-                        } else {
-                            next.remove(model.items[i].relativePath)
-                        }
-                    }
-                    model.selected = next
-                }
-                brushAnchor = nil
-                brushCurrent = nil
-                brushing = false
-            }
     }
 
     private func absolutePath(for item: QQImageItem) -> String {
